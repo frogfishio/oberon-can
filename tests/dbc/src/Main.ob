@@ -1,0 +1,118 @@
+(* The notation of DBC files: the right form, and the place of every kind of mistake. *)
+MODULE Main;
+IMPORT CAN, D := CAN.DBC, S := CAN.Signals, Random, Text;
+
+CONST Alphabet = "0123456789|@+-(),. eE[]x";
+
+VAR s: S.Signal; at: INTEGER; seed: Random.State;
+
+PROCEDURE Right(text: STRING; start, length: INTEGER; bigEndian, signed: BOOLEAN; factor, offset: REAL);
+VAR none: S.Signal;
+BEGIN
+  s := none; ASSERT((D.Parse(text, s, at) = D.Ok) & (at = -1));
+  ASSERT((s.start = start) & (s.length = length) & (s.bigEndian = bigEndian) & (s.signed = signed) & (s.factor = factor) & (s.offset = offset))
+END Right;
+
+PROCEDURE Wrong(text: STRING; status, place: INTEGER);
+BEGIN
+  s.start := 11; s.length := 22; s.factor := 33.0; ASSERT(D.Parse(text, s, at) = status); ASSERT(at = place);
+  ASSERT((s.start = 11) & (s.length = 22) & (s.factor = 33.0))
+END Wrong;
+
+(* Every beginning of a right text: the mistake is where it is cut off. *)
+PROCEDURE Cut;
+VAR i: INTEGER; whole, part: STRING;
+BEGIN
+  whole := "0|12@0- (0.01,-2.5e-1)";
+  FOR i := 0 TO LEN(whole) - 1 DO ASSERT(Text.Substr(whole, 0, i, part)); Wrong(part, D.Syntax, i) END;
+  Right(whole, 0, 12, TRUE, TRUE, 0.01, -0.25)
+END Cut;
+
+PROCEDURE Long;
+VAR zeros: STRING;
+BEGIN
+  ASSERT(Text.Repeat("0", 5000, zeros));
+  Right(zeros + "7|" + zeros + "8@1+ (" + zeros + "2." + zeros + "," + zeros + "3)", 7, 8, FALSE, FALSE, 2.0, 3.0);
+  Wrong("7|1" + zeros + "@1+ (1,0)", D.Syntax, 2); Wrong("0|8@1+ (1,1" + zeros + ")", D.Syntax, 10);
+  Wrong("0|8@1+ (1,0)" + zeros, D.Syntax, 12); Wrong("0|8@1+ (1e-" + zeros + "400,0)", D.BadSignal, -1)   (* less than the smallest REAL: 0 *)
+END Long;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, n))
+RETURN n
+END Below;
+
+(* Write any signal down, and read it back. Then change some characters: whatever comes out, it is one of the three answers and no trap. *)
+PROCEDURE Many;
+VAR round, k, n, place, status, right: INTEGER; text, left, rest, one: STRING; a: S.Signal; kept: BOOLEAN;
+BEGIN
+  right := 0;
+  FOR round := 1 TO 4000 DO
+    a.start := Below(512); a.length := Below(64) + 1; a.bigEndian := Below(2) = 0; a.signed := Below(2) = 0;
+    a.factor := (FLT(Below(2000000)) - 1000000.5) / 1000.0; a.offset := (FLT(Below(2000000)) - 1000000.0) * 1.0E-7;
+    text := Text.FromInt(a.start) + "|" + Text.FromInt(a.length) + "@";
+    IF a.bigEndian THEN text := text + "0" ELSE text := text + "1" END;
+    IF a.signed THEN text := text + "- (" ELSE text := text + "+ (" END;
+    text := text + Text.FromReal(a.factor) + "," + Text.FromReal(a.offset) + ")";
+    Right(text, a.start, a.length, a.bigEndian, a.signed, a.factor, a.offset);
+    n := Below(3) + 1;
+    FOR k := 1 TO n DO
+      place := Below(LEN(text)); ASSERT(Text.Substr(text, 0, place, left)); ASSERT(Text.Substr(Alphabet, Below(LEN(Alphabet)), 1, one));
+      ASSERT(Text.Substr(text, place + 1, LEN(text) - place - 1, rest)); text := left + one + rest
+    END;
+    s := a; status := D.Parse(text, s, at);
+    kept := (s.start = a.start) & (s.length = a.length) & (s.bigEndian = a.bigEndian) & (s.signed = a.signed) & (s.factor = a.factor) & (s.offset = a.offset);
+    IF status = D.Ok THEN INC(right); ASSERT((at = -1) & S.Valid(s))
+    ELSIF status = D.BadSignal THEN ASSERT((at = -1) & kept)
+    ELSE ASSERT((status = D.Syntax) & (at >= 0) & (at <= LEN(text)) & kept) END
+  END;
+  ASSERT((right > 100) & (right < 3900))
+END Many;
+
+(* Every status has words of its own, in whichever module it is named. *)
+PROCEDURE Words;
+VAR i, k: INTEGER;
+BEGIN
+  ASSERT((CAN.Ok = 0) & (S.Ok = 0) & (D.Ok = 0) & (CAN.BadFrame = S.BadFrame) & (D.BadSignal = S.BadSignal));
+  FOR i := 0 TO 7 DO
+    ASSERT(D.Describe(i) # D.Describe(-1)); FOR k := 0 TO i - 1 DO ASSERT(D.Describe(i) # D.Describe(k)) END
+  END;
+  ASSERT(D.Describe(CAN.BadFrame) = "there is no such frame: the identifier is too large, or the length is not one that this kind of frame can have");
+  ASSERT(D.Describe(D.BadSignal) = "there is no such signal: the start, the length, the factor or the offset is not possible");
+  ASSERT(D.Describe(S.OutsideFrame) = "the frame has too few bytes for the signal");   (* outside *)
+  ASSERT((D.Describe(S.BadNumber) = "the value is infinite or not a number") & (D.Describe(D.Syntax) = "the text is not start|length@order sign (factor,offset)") & (D.Describe(0) = "no error"));
+  ASSERT((D.Describe(8) = "unknown status") & (D.Describe(-1) = "unknown status"));
+  ASSERT((D.Describe(CAN.InvalidRange) = "the part does not lie inside the array") & (D.Describe(S.TooLarge) = "the number does not fit"))
+END Words;
+
+(* A tab is a blank between all parts, and the line may go on or end after the bracket. *)
+PROCEDURE Blanks;
+VAR tab: STRING;
+BEGIN
+  tab := STR(9X);
+  Right(tab + "8" + tab + "|" + tab + "9" + tab + "@" + tab + "1" + tab + "-" + tab + "(" + tab + "2" + tab + "," + tab + "3" + tab + ")", 8, 9, FALSE, TRUE, 2.0, 3.0);
+  Right("1|2@1+ (1,0)" + tab + "x", 1, 2, FALSE, FALSE, 1.0, 0.0);   (* a tab behind *)
+  Right("1|2@1+ (1,0)" + STR(0AX) + "x", 1, 2, FALSE, FALSE, 1.0, 0.0);   (* a new line behind *)
+  Wrong("0|8@1+ (.5,0)", D.Syntax, 8); Wrong("0|8@1+ (5.,0)", D.Syntax, 10); Wrong("0|8@1+ (1,.5)", D.Syntax, 10); Wrong("0|8@1+ (1,5.)", D.Syntax, 12)
+END Blanks;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Right("0|12@0- (0.01,250)", 0, 12, TRUE, TRUE, 0.01, 250.0);
+  Right("6|6@0+ (0.1,0)", 6, 6, TRUE, FALSE, 0.1, 0.0);
+  Right("32|16@1+ (1E-3,-40.5)", 32, 16, FALSE, FALSE, 0.001, -40.5);
+  Right("  8 | 8 @ 1 - ( 2 , 1e+2 )", 8, 8, FALSE, TRUE, 2.0, 100.0);
+  Right("0|12@0-(0.01,250) [229.53|270.47] ''degK'' Vector__XXX", 0, 12, TRUE, TRUE, 0.01, 250.0);
+  Right("1|2@1+ (1,0)" + STR(0DX), 1, 2, FALSE, FALSE, 1.0, 0.0);
+  Right("1|2@1+ (1,0)[0|3]", 1, 2, FALSE, FALSE, 1.0, 0.0); Right("1|2@1+ (1E-005,+0)", 1, 2, FALSE, FALSE, 0.00001, 0.0);
+  Wrong("", D.Syntax, 0); Wrong("x|12@0- (1,0)", D.Syntax, 0); Wrong("0,12@0- (1,0)", D.Syntax, 1); Wrong("0|@0- (1,0)", D.Syntax, 2);
+  Wrong("0|12#0- (1,0)", D.Syntax, 4); Wrong("0|12@2- (1,0)", D.Syntax, 5); Wrong("0|12@0 (1,0)", D.Syntax, 7); Wrong("0|12@0- 1,0)", D.Syntax, 8);
+  Wrong("0|12@0- (1;0)", D.Syntax, 10); Wrong("0|12@0- (,0)", D.Syntax, 9); Wrong("0|12@0- (1,)", D.Syntax, 11); Wrong("0|12@0- (1,0", D.Syntax, 12);
+  Wrong("0|12@0- (1,0)x", D.Syntax, 13); Wrong("0|12@0- (1.,0)", D.Syntax, 11); Wrong("0|1.5@0- (1,0)", D.Syntax, 3);
+  Wrong("99999999999999999999|1@0- (1,0)", D.Syntax, 0); Wrong("0|8@1+ (1e999,0)", D.Syntax, 8);
+  Wrong("0|0@1+ (1,0)", D.BadSignal, -1); Wrong("0|65@1- (1,0)", D.BadSignal, -1); Wrong("512|8@1- (1,0)", D.BadSignal, -1); Wrong("0|8@1+ (0,0)", D.BadSignal, -1);
+  Wrong("-1|8@1+ (1,0)", D.BadSignal, -1); Cut; Long; Random.Seed(seed, 20261230); Many; Blanks; Words
+RETURN 0
+END main;
+END Main.

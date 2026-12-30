@@ -1,0 +1,38 @@
+MODULE Main;
+(* A battery reports in frames of CAN FD: its voltage in steps of 0.001, and a serial number of 64 bits. *)
+IMPORT CAN, S := CAN.Signals, Bytes, Text, Con := IO.Console;
+
+VAR voltage, serial: S.Signal; frame: CAN.Frame; log: ARRAY 64 OF BYTE;
+
+PROCEDURE Describe;
+BEGIN
+  voltage.start := 0; voltage.length := 16; voltage.factor := 0.001;
+  serial.start := 16; serial.length := 64; serial.factor := 1.0
+END Describe;
+
+PROCEDURE Write;
+VAR i: INTEGER;
+BEGIN
+  frame.id := 18FF50E5H; frame.extended := TRUE; frame.fd := TRUE;
+  frame.length := 12;                       (* 10 bytes are used, but there is no such frame: 12 is the next length *)
+  ASSERT(CAN.Valid(frame));
+  ASSERT(S.Put(frame, voltage, 12.6) = S.Ok);
+  ASSERT(S.PutRaw(frame, serial, 9007199254740993) = S.Ok);
+  FOR i := 0 TO frame.length - 1 DO log[i] := frame.data[i] END
+END Write;
+
+PROCEDURE Read;
+VAR part: Bytes.Range; value: REAL; raw: INTEGER;
+BEGIN
+  ASSERT(Bytes.Prefix(log, 12, part));      (* the first 12 bytes of the array *)
+  ASSERT(CAN.SetData(frame, log, part) = CAN.Ok);
+  ASSERT((S.Get(frame, voltage, value) = S.Ok) & (S.GetRaw(frame, serial, raw) = S.Ok));
+  ASSERT(Con.PrintLine(Text.FromReal(value) + " volts, number " + Text.FromInt(raw)) = 0)
+END Read;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Describe; Write; Read;
+  RETURN 0
+END main;
+END Main.

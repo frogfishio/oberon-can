@@ -1,0 +1,104 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(*! Do you have a DBC file that says what the messages of a car or machine mean? Copy the part of a signal behind the colon, such as
+    0|12@0- (0.01,250), and give it to Parse. *)
+(** Read how a signal lies in a frame, in the notation of DBC files. This module needs a heap, CAN and CAN.Signals do not.
+    Describe says what a status of any of the three modules means. *)
+MODULE CAN.DBC;
+IMPORT CAN, S := CAN.Signals, Text, P := Text.Parse;
+
+CONST
+  (** Done. *)
+  Ok* = 0;
+  (** From Parse: the form is right, but there can be no such signal: see Valid in CAN.Signals. *)
+  BadSignal* = 2;
+  (** From Parse: the text is not in the form that Parse describes. `errorAt` is the place. *)
+  Syntax* = 7;
+
+PROCEDURE Skip(text: STRING; VAR at: INTEGER);
+VAR length: INTEGER;
+BEGIN
+  length := LEN(text); WHILE (at < length) & ((text[at] = " ") OR (text[at] = 9X)) DO INC(at) END
+END Skip;
+
+(* The one character `wanted`, with blanks before it. *)
+PROCEDURE Take(text: STRING; wanted: CHAR; VAR at: INTEGER): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN
+  Skip(text, at); found := (at < LEN(text)) & (text[at] = wanted); IF found THEN INC(at) END
+RETURN found
+END Take;
+
+(* The characters of a number from `at` on. *)
+PROCEDURE Number(text: STRING; VAR at: INTEGER): STRING;
+VAR from, length: INTEGER; part: STRING;
+BEGIN
+  Skip(text, at); from := at; length := LEN(text);
+  WHILE (at < length) & ((text[at] >= "0") & (text[at] <= "9") OR (text[at] = "+") OR (text[at] = "-") OR (text[at] = ".")
+                         OR (text[at] = "e") OR (text[at] = "E")) DO INC(at) END;
+  ASSERT(Text.Substr(text, from, at - from, part))
+RETURN part
+END Number;
+
+(* Where a number is wrong: at a character, or as a whole because it is too large. *)
+PROCEDURE Place(from, wrong, status: INTEGER): INTEGER;
+BEGIN IF (status = P.MissingDigits) OR (status = P.InvalidDigit) THEN INC(from, wrong) END
+RETURN from
+END Place;
+
+PROCEDURE Whole(text: STRING; VAR at, value: INTEGER): BOOLEAN;
+VAR from, wrong, status: INTEGER; part: STRING;
+BEGIN
+  Skip(text, at); from := at; part := Number(text, at); status := Text.ParseInt(part, value, wrong);
+  IF status # P.Ok THEN at := Place(from, wrong, status) END
+RETURN status = P.Ok
+END Whole;
+
+PROCEDURE Real(text: STRING; VAR at: INTEGER; VAR value: REAL): BOOLEAN;
+VAR from, wrong, status: INTEGER; part: STRING;
+BEGIN
+  Skip(text, at); from := at; part := Number(text, at); status := Text.ParseReal(part, value, wrong);
+  IF status # P.Ok THEN at := Place(from, wrong, status) END
+RETURN status = P.Ok
+END Real;
+
+(** Fill `s` from a text such as `0|12@0- (0.01,250)`: start | length @ order sign (factor,offset). The order is 0 for big-endian and 1 for
+    little-endian, the sign + for unsigned and - for signed. Blanks may stand between the parts. After the closing bracket the text may end,
+    or a blank or the range [0|100] and the rest of the line may follow: the range, the unit and the receivers are not read, and no range is
+    checked later. That a signal holds an IEEE number stands elsewhere in a DBC file (SIG_VALTYPE_), so Parse cannot say it, and CAN.Signals does
+    not read such a signal. A number needs a digit on both sides of its point: .5 and 5. are Syntax.
+    Ok, Syntax or BadSignal. `errorAt` is the index of the first character that is wrong, or of the first one of a number that is too large; -1
+    unless the status is Syntax. Unless it is Ok, `s` is unchanged. *)
+PROCEDURE Parse*(text: STRING; VAR s: S.Signal; VAR errorAt: INTEGER): INTEGER;
+VAR new: S.Signal; at, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  at := 0;
+  ok := Whole(text, at, new.start) & Take(text, "|", at) & Whole(text, at, new.length) & Take(text, "@", at);
+  IF ok THEN new.bigEndian := Take(text, "0", at); ok := new.bigEndian OR Take(text, "1", at) END;
+  IF ok THEN new.signed := Take(text, "-", at); ok := new.signed OR Take(text, "+", at) END;
+  ok := ok & Take(text, "(", at) & Real(text, at, new.factor) & Take(text, ",", at) & Real(text, at, new.offset) & Take(text, ")", at);
+  ok := ok & ((at = LEN(text)) OR (text[at] = " ") OR (text[at] = "[") OR (text[at] = 9X) OR (text[at] = 0DX) OR (text[at] = 0AX));
+  IF ~ok THEN status := Syntax; errorAt := at
+  ELSE
+    errorAt := -1;
+    IF S.Valid(new) THEN s := new; status := Ok ELSE status := BadSignal END
+  END
+RETURN status
+END Parse;
+
+(** What a status of CAN, CAN.Signals or CAN.DBC means, in a few words. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  IF status = Ok THEN s := "no error"
+  ELSIF status = CAN.BadFrame THEN s := "there is no such frame: the identifier is too large, or the length is not one that this kind of frame can have"
+  ELSIF status = BadSignal THEN s := "there is no such signal: the start, the length, the factor or the offset is not possible"
+  ELSIF status = S.OutsideFrame THEN s := "the frame has too few bytes for the signal"
+  ELSIF status = S.TooLarge THEN s := "the number does not fit"
+  ELSIF status = S.BadNumber THEN s := "the value is infinite or not a number"
+  ELSIF status = CAN.InvalidRange THEN s := "the part does not lie inside the array"
+  ELSIF status = Syntax THEN s := "the text is not start|length@order sign (factor,offset)"
+  ELSE s := "unknown status" END
+RETURN s
+END Describe;
+END CAN.DBC.

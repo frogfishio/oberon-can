@@ -1,0 +1,24 @@
+MODULE Main;
+IMPORT CAN, D := CAN.DBC, S := CAN.Signals, Text, Con := IO.Console;
+
+(* An engine reports in frame 496. How its signals lie in the 8 bytes is copied from its DBC file. *)
+PROCEDURE main(): INTEGER;
+VAR frame: CAN.Frame; temperature, radius: S.Signal; value: REAL; at, status: INTEGER;
+BEGIN
+  ASSERT(D.Parse("0|12@0- (0.01,250)", temperature, at) = D.Ok);
+  ASSERT(D.Parse("6|6@0+ (0.1,0)", radius, at) = D.Ok);
+  (* A message as it came from the bus: C0 06 E0 00 00 00 00 00. *)
+  frame.id := 496; frame.length := 8;
+  frame.data[0] := 0C0H; frame.data[1] := 6; frame.data[2] := 0E0H;
+  ASSERT(S.Get(frame, temperature, value) = S.Ok);
+  status := Con.PrintLine("temperature " + Text.FromReal(value));
+  ASSERT(S.Get(frame, radius, value) = S.Ok);
+  status := Con.PrintLine("radius " + Text.FromReal(value));
+  (* The answer: a new radius. The temperature in the same frame stays. *)
+  ASSERT(S.Put(frame, radius, 4.5) = S.Ok);
+  status := Con.PrintLine("byte 0 is now " + Text.FromInt(frame.data[0]));
+  status := S.Put(frame, radius, 7.0);
+  IF status # S.Ok THEN status := Con.PrintLine("a radius of 7: " + D.Describe(status)) END;
+  RETURN 0
+END main;
+END Main.

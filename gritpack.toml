@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/can"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "The numbers in the messages of a CAN bus: take signals out of frames and put them in, as a DBC file describes them."
+keywords = ["oberon", "oberon-07z", "can", "can-fd", "dbc", "automotive", "signals"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "^1.0.0"

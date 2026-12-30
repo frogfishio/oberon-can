@@ -1,0 +1,204 @@
+(* Frames worked out by hand, and everything that is refused. This program also runs without a heap. *)
+MODULE Main;
+IMPORT CAN, S := CAN.Signals, Bytes, Math, U := Bits.U64, SYSTEM;
+
+CONST Untouched = 123456789;
+
+VAR f, before: CAN.Frame; s: S.Signal; raw: INTEGER; x: REAL;
+
+PROCEDURE Same(a, b: CAN.Frame): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := (a.id = b.id) & (a.length = b.length) & (a.extended = b.extended) & (a.fd = b.fd) & (a.remote = b.remote);
+  FOR i := 0 TO CAN.MaxData - 1 DO same := same & (a.data[i] = b.data[i]) END
+RETURN same
+END Same;
+
+PROCEDURE Set(start, length: INTEGER; bigEndian, signed: BOOLEAN; factor, offset: REAL);
+BEGIN
+  s.start := start; s.length := length; s.bigEndian := bigEndian; s.signed := signed; s.factor := factor; s.offset := offset
+END Set;
+
+PROCEDURE Clear(length: INTEGER);
+VAR none: CAN.Frame;
+BEGIN f := none; f.length := length
+END Clear;
+
+(* The number 0ABCH in 12 bits. Little-endian from bit 4 on: 0CH in the upper half of byte 0, then 0ABH. Big-endian from bit 3 down: 0AH in the
+   lower half of byte 0, then 0BCH. *)
+PROCEDURE Orders;
+BEGIN
+  Clear(8); Set(4, 12, FALSE, FALSE, 1.0, 0.0); ASSERT(S.PutRaw(f, s, 0ABCH) = S.Ok);
+  ASSERT((f.data[0] = 0C0H) & (f.data[1] = 0ABH) & (f.data[2] = 0));
+  ASSERT((S.GetRaw(f, s, raw) = S.Ok) & (raw = 0ABCH));
+  s.signed := TRUE; ASSERT((S.GetRaw(f, s, raw) = S.Ok) & (raw = 0ABCH - 4096));
+  Clear(8); Set(3, 12, TRUE, FALSE, 1.0, 0.0); ASSERT(S.PutRaw(f, s, 0ABCH) = S.Ok);
+  ASSERT((f.data[0] = 0AH) & (f.data[1] = 0BCH) & (f.data[2] = 0));
+  ASSERT((S.GetRaw(f, s, raw) = S.Ok) & (raw = 0ABCH))
+END Orders;
+
+(* Three signals in one frame. 250.55 degrees are 55 steps of 0.01 above 250: 0000 0011 0111 in bit 0 of byte 0, byte 1 and the top of byte 2.
+   A radius of 3.2 is 32 steps: 100000 in bits 6 to 1. The switch is bit 7. Together 1100 0000, 0000 0110, 1110 0000. *)
+PROCEDURE Engine;
+BEGIN
+  Clear(8); f.id := 496;
+  Set(0, 12, TRUE, TRUE, 0.01, 250.0); ASSERT(S.Put(f, s, 250.55) = S.Ok);
+  Set(6, 6, TRUE, FALSE, 0.1, 0.0); ASSERT(S.Put(f, s, 3.2) = S.Ok);
+  Set(7, 1, TRUE, FALSE, 1.0, 0.0); ASSERT(S.Put(f, s, 1.0) = S.Ok);
+  ASSERT((f.data[0] = 0C0H) & (f.data[1] = 6) & (f.data[2] = 0E0H) & (f.data[3] = 0));
+  Set(0, 12, TRUE, TRUE, 0.01, 250.0); ASSERT((S.Get(f, s, x) = S.Ok) & (ABS(x - 250.55) < 1.0E-9))
+END Engine;
+
+(* Half steps go to the even number, others to the nearest. *)
+PROCEDURE Step(value: REAL; expected: INTEGER);
+BEGIN ASSERT((S.Put(f, s, value) = S.Ok) & (S.GetRaw(f, s, raw) = S.Ok) & (raw = expected))
+END Step;
+
+PROCEDURE Steps;
+BEGIN
+  Clear(8); Set(0, 8, FALSE, TRUE, 0.5, 10.0);
+  Step(10.25, 0); Step(10.75, 2); Step(11.25, 2); Step(9.75, 0); Step(9.25, -2); Step(10.26, 1); Step(9.74, -1); Step(-54.25, -128); Step(73.5, 127);
+  Set(0, 8, FALSE, TRUE, -0.5, 0.0); Step(1.0, -2); Step(-3.0, 6)
+END Steps;
+
+(* No call takes this frame with this signal, and none touches anything. *)
+PROCEDURE Refused(status: INTEGER);
+BEGIN
+  before := f; raw := Untouched; x := 0.5;
+  ASSERT(S.Get(f, s, x) = status); ASSERT(S.GetRaw(f, s, raw) = status); ASSERT(S.Put(f, s, 1.0) = status); ASSERT(S.PutRaw(f, s, 1) = status);
+  ASSERT(Same(f, before) & (raw = Untouched) & (x = 0.5))
+END Refused;
+
+PROCEDURE TooLarge(value: REAL; whole: INTEGER);
+BEGIN
+  before := f; ASSERT(S.Put(f, s, value) = S.TooLarge); ASSERT(S.PutRaw(f, s, whole) = S.TooLarge);
+  ASSERT(Same(f, before))   (* not cut, not limited *)
+END TooLarge;
+
+PROCEDURE Refusals;
+VAR none: S.Signal; infinite: REAL; i: INTEGER;
+BEGIN
+  Clear(8); FOR i := 0 TO 7 DO f.data[i] := 90 + i END;
+  s := none; Refused(S.BadSignal);
+  Set(0, 0, FALSE, FALSE, 1.0, 0.0); Refused(S.BadSignal); Set(0, 65, FALSE, TRUE, 1.0, 0.0); Refused(S.BadSignal);
+  Set(-1, 8, FALSE, FALSE, 1.0, 0.0); Refused(S.BadSignal); Set(512, 8, FALSE, FALSE, 1.0, 0.0); Refused(S.BadSignal);
+  Set(0, 8, FALSE, FALSE, 0.0, 0.0); Refused(S.BadSignal);
+  infinite := SYSTEM.VAL(REAL, U.FromWord(LSL(2047, 52)));
+  Set(0, 8, FALSE, FALSE, infinite, 0.0); Refused(S.BadSignal); Set(0, 8, FALSE, FALSE, 1.0, infinite); Refused(S.BadSignal);
+  Set(57, 8, FALSE, FALSE, 1.0, 0.0); Refused(S.OutsideFrame); Set(56, 2, TRUE, FALSE, 1.0, 0.0); Refused(S.OutsideFrame);
+  Set(0, 8, FALSE, FALSE, 1.0, 0.0); f.remote := TRUE; Refused(S.OutsideFrame); f.remote := FALSE; f.id := 2048; Refused(S.BadFrame); f.id := 0;
+  ASSERT((S.Put(f, s, infinite) = S.BadNumber) & (S.Put(f, s, infinite - infinite) = S.BadNumber));
+  TooLarge(256.0, 256); TooLarge(255.5, 256); TooLarge(-0.51, -1); TooLarge(1.0E300, Math.MinInt);
+  s.signed := TRUE; TooLarge(128.0, 128); TooLarge(-129.0, -129); TooLarge(-1.0E19, Math.MaxInt);
+  Set(0, 64, TRUE, TRUE, 1.0, 0.0); s.start := 7;
+  ASSERT(S.PutRaw(f, s, Math.MinInt) = S.Ok); ASSERT((S.GetRaw(f, s, raw) = S.Ok) & (raw = Math.MinInt) & (f.data[0] = 128) & (f.data[7] = 0));
+  ASSERT(S.Put(f, s, 9.3E18) = S.TooLarge)
+END Refusals;
+
+(* The largest and smallest numbers in every field. *)
+PROCEDURE Extremes;
+VAR i, wild: INTEGER; none: REAL; src: ARRAY 4 OF BYTE; part: Bytes.Range;
+BEGIN
+  none := SYSTEM.VAL(REAL, U.FromWord(LSL(4095, 51)));   (* not a number *)
+  Clear(8); Set(0, 8, FALSE, FALSE, 1.0, 0.0); ASSERT(S.Valid(s));
+  Set(511, 64, TRUE, TRUE, 1.0, 0.0); ASSERT(S.Valid(s)); Refused(S.OutsideFrame);
+  Set(0, 8, FALSE, FALSE, none, 0.0); ASSERT(~S.Valid(s)); Refused(S.BadSignal); Set(0, 8, FALSE, FALSE, 1.0, none); Refused(S.BadSignal);
+  Set(0, 8, FALSE, FALSE, -0.0, 0.0); Refused(S.BadSignal);
+  FOR i := 0 TO 1 DO
+    IF i = 0 THEN wild := Math.MaxInt ELSE wild := Math.MinInt END;
+    Set(wild, 8, i = 0, FALSE, 1.0, 0.0); Refused(S.BadSignal); Set(0, wild, i = 0, FALSE, 1.0, 0.0); Refused(S.BadSignal);
+    Set(0, 8, FALSE, FALSE, 1.0, 0.0);
+    Clear(8); f.id := wild; Refused(S.BadFrame); Clear(wild); Refused(S.BadFrame); f.fd := TRUE; Refused(S.BadFrame);
+    Clear(0); before := f; part.start := wild; part.count := 1; ASSERT(CAN.SetData(f, src, part) = CAN.InvalidRange);
+    part.start := 1; part.count := wild; ASSERT(CAN.SetData(f, src, part) = CAN.InvalidRange); ASSERT(Same(f, before))
+  END;
+  part.start := -1; part.count := 2; ASSERT(CAN.SetData(f, src, part) = CAN.InvalidRange);
+  part.start := 4; part.count := 0; ASSERT((CAN.SetData(f, src, part) = CAN.Ok) & (f.length = 0));
+  (* 255 steps of 1.0E308 are more than a REAL can be. *)
+  Clear(8); f.data[0] := 255; Set(0, 8, FALSE, FALSE, 1.0E308, 0.0); x := 0.5; ASSERT((S.Get(f, s, x) = S.BadNumber) & (x = 0.5));   (* infinite *)
+  ASSERT((S.GetRaw(f, s, raw) = S.Ok) & (raw = 255)); f.data[0] := 1; ASSERT((S.Get(f, s, x) = S.Ok) & (x = 1.0E308))
+END Extremes;
+
+(* 64 bits without a sign: 2^63 and more are no INTEGER, but Get and Put know them. *)
+PROCEDURE Unsigned64;
+VAR i: INTEGER;
+BEGIN
+  Set(0, 64, FALSE, FALSE, 1.0, 0.0);
+  Clear(8); ASSERT(S.PutRaw(f, s, Math.MaxInt) = S.Ok); ASSERT((f.data[0] = 255) & (f.data[7] = 127));
+  ASSERT((S.GetRaw(f, s, raw) = S.Ok) & (raw = Math.MaxInt)); ASSERT(S.PutRaw(f, s, -1) = S.TooLarge); ASSERT(f.data[7] = 127);
+  f.data[7] := 255; raw := Untouched; ASSERT((S.GetRaw(f, s, raw) = S.TooLarge) & (raw = Untouched));   (* no negative number *)
+  ASSERT((S.Get(f, s, x) = S.Ok) & (x = 1.8446744073709551616E19));
+  s.signed := TRUE; ASSERT((S.GetRaw(f, s, raw) = S.Ok) & (raw = -1)); s.signed := FALSE;
+  (* 2^63 + 1025 lies just above the middle of 2^63 and 2^63 + 2048, the next REAL. *)
+  Clear(8); f.data[7] := 128; f.data[1] := 4; f.data[0] := 1; ASSERT((S.Get(f, s, x) = S.Ok) & (x = 9223372036854777856.0));   (* rounded once *)
+  f.data[0] := 0; ASSERT((S.Get(f, s, x) = S.Ok) & (x = 9223372036854775808.0));
+  ASSERT(S.Put(f, s, 9223372036854775808.0) = S.Ok); ASSERT((f.data[7] = 128) & (f.data[1] = 0));
+  ASSERT(S.Put(f, s, 18446744073709549568.0) = S.Ok);   (* 2^64 - 2048 *)
+  ASSERT((f.data[0] = 0) & (f.data[1] = 0F8H)); FOR i := 2 TO 7 DO ASSERT(f.data[i] = 255) END;
+  before := f; ASSERT(S.Put(f, s, 1.8446744073709551616E19) = S.TooLarge); ASSERT(S.Put(f, s, -1.0) = S.TooLarge);
+  ASSERT(S.Put(f, s, -9.3E18) = S.TooLarge); ASSERT(S.Put(f, s, 1.0E300) = S.TooLarge); ASSERT(Same(f, before));
+  s.length := 63; ASSERT(S.Put(f, s, 9223372036854775808.0) = S.TooLarge); ASSERT(Same(f, before))
+END Unsigned64;
+
+(* One variable given twice. *)
+PROCEDURE Aliases;
+VAR part: Bytes.Range; i: INTEGER;
+BEGIN
+  Clear(8); FOR i := 0 TO 7 DO f.data[i] := 10 + i END;
+  part.start := 2; part.count := 5; ASSERT(CAN.SetData(f, f.data, part) = CAN.Ok);
+  FOR i := 0 TO 4 DO ASSERT(f.data[i] = 12 + i) END; ASSERT((f.length = 5) & (f.data[5] = 0) & (f.data[7] = 0));
+  Set(8, 8, FALSE, FALSE, 0.5, 1.0); ASSERT((S.GetRaw(f, s, s.start) = S.Ok) & (s.start = 13));
+  Set(8, 8, FALSE, FALSE, 0.5, 1.0); ASSERT((S.Get(f, s, s.factor) = S.Ok) & (s.factor = 7.5));
+  Set(8, 8, FALSE, FALSE, 0.5, 1.0); ASSERT((S.Put(f, s, s.offset) = S.Ok) & (f.data[1] = 0))
+END Aliases;
+
+PROCEDURE Is(id, length: INTEGER; extended, fd, remote, valid: BOOLEAN);
+BEGIN
+  f.id := id; f.length := length; f.extended := extended; f.fd := fd; f.remote := remote; ASSERT(CAN.Valid(f) = valid)
+END Is;
+
+PROCEDURE Frames;
+VAR i: INTEGER; src: ARRAY 70 OF BYTE; part: Bytes.Range;
+BEGIN
+  Clear(0); ASSERT(CAN.Valid(f));
+  Is(2047, 8, FALSE, FALSE, FALSE, TRUE); Is(2048, 8, FALSE, FALSE, FALSE, FALSE); Is(2048, 8, TRUE, FALSE, FALSE, TRUE);
+  Is(536870911, 0, TRUE, TRUE, FALSE, TRUE); Is(536870912, 0, TRUE, FALSE, FALSE, FALSE); Is(-1, 0, FALSE, FALSE, FALSE, FALSE);
+  Is(1, 8, FALSE, FALSE, TRUE, TRUE); Is(1, 8, FALSE, TRUE, TRUE, FALSE);
+  FOR i := -1 TO 65 DO
+    Is(1, i, FALSE, FALSE, FALSE, (i >= 0) & (i <= 8));
+    Is(1, i, FALSE, TRUE, FALSE, (i >= 0) & (i <= 8) OR (i = 12) OR (i = 16) OR (i = 20) OR (i = 24) OR (i = 32) OR (i = 48) OR (i = 64))
+  END;
+  FOR i := 0 TO 69 DO src[i] := 100 + i END;
+  Clear(0); f.id := 5; part.start := 2; part.count := 8; ASSERT(CAN.SetData(f, src, part) = CAN.Ok);
+  ASSERT((f.length = 8) & (f.data[0] = 102) & (f.data[7] = 109) & (f.data[8] = 0) & (f.id = 5));
+  before := f; part.count := 9; ASSERT(CAN.SetData(f, src, part) = CAN.BadFrame); part.count := 69; ASSERT(CAN.SetData(f, src, part) = CAN.InvalidRange);
+  part.count := 4; f.remote := TRUE; ASSERT(CAN.SetData(f, src, part) = CAN.BadFrame); f.remote := FALSE; ASSERT(Same(f, before));
+  f.fd := TRUE; part.count := 13; ASSERT(CAN.SetData(f, src, part) = CAN.BadFrame); part.count := 64; ASSERT(CAN.SetData(f, src, part) = CAN.Ok);
+  ASSERT((f.length = 64) & (f.data[63] = 165));
+  part.count := 3; ASSERT(CAN.SetData(f, src, part) = CAN.Ok); ASSERT((f.length = 3) & (f.data[2] = 104) & (f.data[3] = 0) & (f.data[63] = 0))
+END Frames;
+
+(* The number after BO_ in a DBC file has bit 31 set for an identifier of 29 bits. *)
+PROCEDURE Message;
+VAR frame: CAN.Frame; number: INTEGER;
+BEGIN
+  frame.id := 2364540158; ASSERT(~CAN.Valid(frame)); frame.extended := TRUE; ASSERT(~CAN.Valid(frame));
+  number := 2364540158;
+  frame.extended := number >= 2147483648;
+  frame.id := number MOD 2147483648;        (* 217056510, or 0CF004FEH *)
+  ASSERT(CAN.Valid(frame) & frame.extended & (frame.id = 217056510) & (frame.id = 0CF004FEH));
+  number := 496; frame.extended := number >= 2147483648; frame.id := number MOD 2147483648; ASSERT(CAN.Valid(frame) & ~frame.extended & (frame.id = 496))
+END Message;
+
+(* The signal is judged before the frame, and the frame before the place of the signal in it. *)
+PROCEDURE Order;
+BEGIN
+  Clear(9); Set(0, 0, FALSE, FALSE, 1.0, 0.0); ASSERT(S.GetRaw(f, s, raw) = S.BadSignal);   (* the signal first *)
+  Set(511, 64, FALSE, FALSE, 1.0, 0.0); Refused(S.BadFrame)
+END Order;
+
+PROCEDURE main(): INTEGER;
+BEGIN Orders; Engine; Steps; Refusals; Extremes; Unsigned64; Aliases; Frames; Message; Order
+RETURN 0
+END main;
+END Main.

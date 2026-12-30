@@ -1,0 +1,62 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(*! Do you have messages from the CAN bus of a car or a machine, from a log or an adapter, and want the numbers in them? CAN.Signals takes them out
+    and puts them in, CAN.DBC reads how they lie there from a DBC file. This is no driver: it does not send or receive. *)
+(** One message of the CAN bus: a Frame, with its rules. The numbers inside a frame are in CAN.Signals. Nothing here needs a heap.
+
+    A status has the same number in CAN, CAN.Signals and CAN.DBC. CAN.DBC.Describe says in words what it means. *)
+MODULE CAN;
+IMPORT Bytes;
+
+CONST
+  (** Done. *)
+  Ok* = 0;
+  (** From SetData: a frame of this kind cannot hold so many bytes. *)
+  BadFrame* = 1;
+  (** From SetData: the part is not inside the array. *)
+  InvalidRange* = 6;
+  (** The most bytes in a frame with `fd`. *)
+  MaxData* = 64;        (* LIMITS.md#fixed-by-the-standard *)
+  MaxClassic = 8;       (* LIMITS.md#fixed-by-the-standard *)
+
+(** One message. A new Frame is a classic data frame with identifier 0 and no data. Set the fields by name, and ask Valid.
+
+    `id`: the identifier, below 2^11, or below 2^29 with `extended`. `length`: how many bytes of `data` count; 0 to 8, or with `fd` also 12, 16, 20,
+    24, 32, 48 and 64. It is a number of bytes, not the code of 4 bits (DLC) that stands for it on the bus. `fd`: a frame of CAN FD. `remote`: a
+    request for data, which has a length but no data; not with `fd`. *)
+TYPE Frame* = RECORD
+  id*, length*: INTEGER;
+  extended*, fd*, remote*: BOOLEAN;
+  data*: ARRAY MaxData OF BYTE
+END;
+
+PROCEDURE LengthFits(length: INTEGER; fd: BOOLEAN): BOOLEAN;
+RETURN (length >= 0) & (length <= MaxClassic)
+  OR fd & ((length = 12) OR (length = 16) OR (length = 20) OR (length = 24) OR (length = 32) OR (length = 48) OR (length = MaxData))
+END LengthFits;
+
+(** Can there be such a frame on a bus? See Frame for the rules. *)
+PROCEDURE Valid*(frame: Frame): BOOLEAN;
+RETURN (frame.id >= 0) & (frame.id < LSL(1, 11 + 18 * ORD(frame.extended)))   (* LIMITS.md#fixed-by-the-standard *)
+  & LengthFits(frame.length, frame.fd) & ~(frame.fd & frame.remote)
+END Valid;
+
+(** Copy the bytes `part` of `src` into the data of a frame, set its `length`, and set the rest of `data` to 0. For all of `src`, `part.start` is 0
+    and `part.count` LEN(src).
+    Ok, BadFrame or InvalidRange. BadFrame if the frame cannot hold so many bytes: set `fd` first for more than 8, and not `remote`. Bytes are never
+    added to reach a length that CAN FD has: for 9 bytes give 12. InvalidRange if the part is not inside `src`. Unless it is Ok, the frame is
+    unchanged. *)
+PROCEDURE SetData*(VAR frame: Frame; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status, i: INTEGER;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSIF frame.remote OR ~LengthFits(part.count, frame.fd) THEN status := BadFrame
+  ELSE
+    (* From the first byte up, so that `src` may be the data of the same frame. *)
+    FOR i := 0 TO part.count - 1 DO frame.data[i] := src[part.start + i] END;
+    FOR i := part.count TO MaxData - 1 DO frame.data[i] := 0 END;
+    frame.length := part.count; status := Ok
+  END
+RETURN status
+END SetData;
+END CAN.

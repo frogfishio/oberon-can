@@ -1,0 +1,179 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** The numbers in a CAN frame. A Signal says which bits belong to a number, and what one step of it is worth. Get and Put work with the value,
+    such as 250.55 degrees, GetRaw and PutRaw with the whole number in the bits.
+
+    Every call returns a status, and changes nothing unless that is Ok. Nothing here needs a heap. To take a Signal from a DBC file, use
+    CAN.DBC. *)
+MODULE CAN.Signals;
+IMPORT CAN, Math;
+
+CONST
+  (** Done. All other statuses are errors, and nothing has changed. *)
+  Ok* = 0;
+  (** CAN.Valid says no to this frame. *)
+  BadFrame* = 1;
+  (** Valid says no to this signal. So it does to a Signal that was never filled. *)
+  BadSignal* = 2;
+  (** The frame has fewer bytes than the signal needs, or it is a remote frame, which has no data. Did you set the `length` of the frame? *)
+  OutsideFrame* = 3;
+  (** The number does not fit, and is not cut or limited. From Put and PutRaw: not in the bits of the signal. From GetRaw: not in an INTEGER, which
+      happens only with 64 bits without a sign. *)
+  TooLarge* = 4;
+  (** From Put: the value is infinite or not a number. From Get: it would be infinite, because `factor` or `offset` is huge. *)
+  BadNumber* = 5;
+  MaxStart = 8 * CAN.MaxData - 1; MaxBits = 64;     (* LIMITS.md#fixed-by-the-standard, LIMITS.md#bits-of-a-signal *)
+  TwoTo64 = 18446744073709551616.0;                (* LIMITS.md#bits-of-a-signal *)
+
+(** How a number lies in the data, as a DBC file says it. Set the fields by name, or use CAN.DBC.Parse. A new Signal is not valid: set at
+    least `length` and `factor`.
+
+    `start`, `length`: the first bit, and how many. Bit 0 is the lowest bit of byte 0, bit 7 its highest, bit 8 the lowest of byte 1.
+    `bigEndian`: FALSE: `start` is the lowest bit of the number, which goes on to higher bits and later bytes ("Intel", @1 in a DBC file).
+    TRUE: `start` is the highest bit, and the number goes on to lower bits and then to the highest bit of the next byte ("Motorola", @0).
+    `signed`: the highest bit is the sign, in two's complement. `factor`, `offset`: value = raw * factor + offset. *)
+TYPE Signal* = RECORD
+  start*, length*: INTEGER;
+  bigEndian*, signed*: BOOLEAN;
+  factor*, offset*: REAL
+END;
+
+(* Bits in the order in which the number takes them, 0 the first bit of the frame: from the lowest of byte 0 on, or big-endian from the highest. *)
+PROCEDURE First(s: Signal): INTEGER;
+VAR first: INTEGER;
+BEGIN
+  first := s.start; IF s.bigEndian THEN first := s.start - s.start MOD 8 + 7 - s.start MOD 8 END
+RETURN first
+END First;
+
+(** Can there be such a signal? `length` is from 1 to 64, `start` from 0 to 511, `factor` is not 0, and `factor` and `offset` are finite. Whether it
+    lies inside a frame is known only with the frame: Get and the others say OutsideFrame. *)
+PROCEDURE Valid*(s: Signal): BOOLEAN;
+RETURN (s.length >= 1) & (s.length <= MaxBits) & (s.start >= 0) & (s.start <= MaxStart)
+  & (s.factor # 0.0) & Math.IsFinite(s.factor) & Math.IsFinite(s.offset)
+END Valid;
+
+PROCEDURE Both(frame: CAN.Frame; s: Signal): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Valid(s) THEN status := BadSignal
+  ELSIF ~CAN.Valid(frame) THEN status := BadFrame
+  ELSIF frame.remote OR (First(s) + s.length > 8 * frame.length) THEN status := OutsideFrame   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE status := Ok END
+RETURN status
+END Both;
+
+(* Has the signal numbers from 2^63 on? They are held as the negative INTEGER with the same bits. *)
+PROCEDURE Unsigned64(s: Signal): BOOLEAN;
+RETURN (s.length = 64) & ~s.signed
+END Unsigned64;
+
+(* The bits of the signal. Both has said Ok. *)
+PROCEDURE Load(frame: CAN.Frame; s: Signal): INTEGER;
+VAR at, done, n, piece, word: INTEGER;
+BEGIN
+  at := First(s); word := 0; done := 0;
+  REPEAT                                          (* the bits of one byte at a time *)
+    n := Math.Min(8 - at MOD 8, s.length - done); piece := frame.data[at DIV 8];
+    IF s.bigEndian THEN word := LSL(word, n) + ASR(piece, 8 - at MOD 8 - n) MOD LSL(1, n)
+    ELSE word := ORD(BITS(word) + BITS(LSL(ASR(piece, at MOD 8) MOD LSL(1, n), done))) END;
+    INC(done, n); INC(at, n)
+  UNTIL done = s.length;
+  IF s.signed & (s.length < 64) & ((s.length - 1) IN BITS(word)) THEN   (* LIMITS.md#bits-of-a-signal *)
+    word := ORD(BITS(word) + {s.length .. 63})
+  END
+RETURN word
+END Load;
+
+(* Put the lowest bits of `word` into the signal. Both has said Ok. *)
+PROCEDURE Store(VAR frame: CAN.Frame; s: Signal; word: INTEGER);
+VAR at, left, n, low, piece, byte: INTEGER;
+BEGIN
+  at := First(s); left := s.length;
+  REPEAT
+    n := Math.Min(8 - at MOD 8, left); DEC(left, n);
+    IF s.bigEndian THEN low := 8 - at MOD 8 - n; piece := ASR(word, left) MOD LSL(1, n)
+    ELSE low := at MOD 8; piece := ASR(word, s.length - left - n) MOD LSL(1, n) END;
+    byte := frame.data[at DIV 8];
+    frame.data[at DIV 8] := ORD(BITS(byte) - {low .. low + n - 1} + BITS(LSL(piece, low)));
+    INC(at, n)
+  UNTIL left = 0
+END Store;
+
+PROCEDURE Fits(s: Signal; raw: INTEGER): BOOLEAN;
+VAR fits: BOOLEAN; above: INTEGER;
+BEGIN
+  IF s.signed THEN above := ASR(raw, s.length - 1); fits := (above = 0) OR (above = -1)
+  ELSE fits := (raw >= 0) & ((s.length = 64) OR (ASR(raw, s.length) = 0)) END
+RETURN fits
+END Fits;
+
+(** The whole number in the bits of the signal, without factor and offset. Always exact.
+    Ok, BadFrame, BadSignal, OutsideFrame or TooLarge. TooLarge is a number of 64 bits without a sign from 2^63 on, which is not in INTEGER: to
+    take its bits as they are, set `signed`; the result is then 2^64 too small. *)
+PROCEDURE GetRaw*(frame: CAN.Frame; s: Signal; VAR raw: INTEGER): INTEGER;
+VAR status, word: INTEGER;
+BEGIN
+  status := Both(frame, s);
+  IF status = Ok THEN
+    word := Load(frame, s);
+    IF Unsigned64(s) & (word < 0) THEN status := TooLarge ELSE raw := word END
+  END
+RETURN status
+END GetRaw;
+
+(** Put a whole number into the bits of the signal, without factor and offset. All other bits stay as they are.
+    Ok, BadFrame, BadSignal, OutsideFrame or TooLarge. *)
+PROCEDURE PutRaw*(VAR frame: CAN.Frame; s: Signal; raw: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Both(frame, s);
+  IF status = Ok THEN
+    IF Fits(s, raw) THEN Store(frame, s, raw) ELSE status := TooLarge END
+  END
+RETURN status
+END PutRaw;
+
+(** The value of the signal: raw * factor + offset, calculated in REAL, which holds 15 digits. A raw number of more than 53 bits is rounded to that
+    first; where every digit counts, as in a serial number, use GetRaw.
+    Ok, BadFrame, BadSignal, OutsideFrame or BadNumber. *)
+PROCEDURE Get*(frame: CAN.Frame; s: Signal; VAR value: REAL): INTEGER;
+VAR status, word: INTEGER; x: REAL;
+BEGIN
+  status := Both(frame, s);
+  IF status = Ok THEN
+    word := Load(frame, s);
+    IF Unsigned64(s) & (word < 0) THEN
+      (* Half of it, with the lowest bit kept, so that it is rounded once and not twice. *)
+      x := 2.0 * FLT(ORD(BITS(ASR(word, 1)) * {0 .. 62} + BITS(word) * {0}))
+    ELSE x := FLT(word) END;
+    x := x * s.factor + s.offset;
+    IF Math.IsFinite(x) THEN value := x ELSE status := BadNumber END
+  END
+RETURN status
+END Get;
+
+(** Put a value into the bits of the signal, as the nearest step: (value - offset) / factor, calculated in REAL and rounded, from the middle to the
+    even number. A signal holds only whole steps, so 3.14 in steps of 0.1 becomes 3.1; Get tells what it has become. All other bits stay as they are.
+    What does not fit is TooLarge, never limited.
+    Ok, BadFrame, BadSignal, OutsideFrame, TooLarge or BadNumber. *)
+PROCEDURE Put*(VAR frame: CAN.Frame; s: Signal; value: REAL): INTEGER;
+VAR status, raw: INTEGER; steps, rest: REAL;
+BEGIN
+  status := Both(frame, s);
+  IF status = Ok THEN
+    IF ~Math.IsFinite(value) THEN status := BadNumber
+    ELSE
+      steps := (value - s.offset) / s.factor;
+      IF Math.Floor(steps, raw) THEN
+        rest := steps - FLT(raw);                 (* a number with a fraction is far below 2^63, so INC is safe *)
+        IF (rest > 0.5) OR (rest = 0.5) & ODD(raw) THEN INC(raw) END;   (* LIMITS.md#fixed-by-the-standard *)
+        IF Fits(s, raw) THEN Store(frame, s, raw) ELSE status := TooLarge END
+      ELSIF Unsigned64(s) & (steps > 0.0) & (steps < TwoTo64) & Math.Floor(steps - TwoTo64, raw) THEN
+        Store(frame, s, raw)                      (* from 2^63 on a REAL is whole, and the difference exact *)
+      ELSE status := TooLarge END
+    END
+  END
+RETURN status
+END Put;
+END CAN.Signals.

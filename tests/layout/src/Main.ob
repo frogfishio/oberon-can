@@ -1,0 +1,84 @@
+(* Every start and every length in a frame of 8 bytes, in both orders, with and without a sign, and many in frames of CAN FD. The other side walks bit
+   by bit, straight from the definition: little-endian from the lowest bit up, big-endian from the highest bit down and from bit 0 of a byte to bit 7
+   of the next. *)
+MODULE Main;
+IMPORT CAN, S := CAN.Signals, Math, Random;
+
+VAR f, expected: CAN.Frame; s: S.Signal; seed: Random.State; place: ARRAY 64 OF INTEGER;   (* where each bit of the number is, the lowest first *)
+
+PROCEDURE Between(low, high: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN ASSERT(Random.Below(seed, high - low + 1, n))
+RETURN low + n
+END Between;
+
+(* Fill `place`. FALSE if a bit is behind the end of the frame. *)
+PROCEDURE Walk(): BOOLEAN;
+VAR i, at: INTEGER; inside: BOOLEAN;
+BEGIN
+  at := s.start; inside := TRUE;
+  FOR i := 0 TO s.length - 1 DO
+    inside := inside & (at < 8 * f.length);
+    IF s.bigEndian THEN
+      place[s.length - 1 - i] := at; IF at MOD 8 = 0 THEN INC(at, 15) ELSE DEC(at) END
+    ELSE place[i] := at; INC(at) END
+  END
+RETURN inside
+END Walk;
+
+PROCEDURE Bit(f: CAN.Frame; at: INTEGER): BOOLEAN;
+RETURN ODD(ASR(f.data[at DIV 8], at MOD 8))
+END Bit;
+
+PROCEDURE One;
+VAR i, b, raw, number, status: INTEGER; bits: SET; inside: BOOLEAN; x: REAL;
+BEGIN
+  FOR i := 0 TO CAN.MaxData - 1 DO f.data[i] := Between(0, 255) END;
+  s.factor := 1.0; IF s.length <= 32 THEN CASE Between(0, 3) OF 0: s.factor := 0.01 | 1: s.factor := -0.125 | 2: s.factor := 1.0E-6 | 3: END END;
+  s.offset := FLT(Between(-400, 400)); inside := Walk(); number := 77; status := S.GetRaw(f, s, number);
+  IF ~inside THEN ASSERT((status = S.OutsideFrame) & (number = 77))   (* outside *)
+  ELSE
+    bits := {}; FOR i := 0 TO s.length - 1 DO IF Bit(f, place[i]) THEN INCL(bits, i) END END;
+    IF s.signed & ((s.length - 1) IN bits) THEN FOR i := s.length TO 63 DO INCL(bits, i) END END;
+    IF ~s.signed & (s.length = 64) & (63 IN bits) THEN ASSERT((status = S.TooLarge) & (number = 77))   (* no INTEGER *)
+    ELSE ASSERT((status = S.Ok) & (BITS(number) = bits)) END;   (* taken out *)
+    (* Another number, and nothing else changes. *)
+    raw := ASR(Random.Next(seed), Math.Max(63 - s.length + ORD(s.signed), 0)); IF s.signed & (Between(0, 1) = 0) THEN raw := -raw - 1 END;
+    expected := f;
+    FOR i := 0 TO s.length - 1 DO
+      IF Bit(expected, place[i]) # (i IN BITS(raw)) THEN
+        b := place[i] DIV 8; expected.data[b] := ORD(BITS(expected.data[b]) / {place[i] MOD 8})   (* the other of 0 and 1 *)
+      END
+    END;
+    ASSERT(S.PutRaw(f, s, raw) = S.Ok);
+    FOR i := 0 TO CAN.MaxData - 1 DO ASSERT(f.data[i] = expected.data[i]) END;   (* put in *)
+    (* What Get gives, Put takes back. *)
+    IF s.length <= 32 THEN
+      ASSERT(S.Get(f, s, x) = S.Ok); ASSERT(ABS(x - (FLT(raw) * s.factor + s.offset)) <= 1.0E-9 * (1.0 + ABS(x)));
+      f.data[place[0] DIV 8] := 0; ASSERT(S.Put(f, s, x) = S.Ok); ASSERT((S.GetRaw(f, s, number) = S.Ok) & (number = raw))   (* there and back *)
+    END;
+    IF s.length <= 53 THEN
+      s.factor := 1.0; s.offset := 0.0; ASSERT(S.PutRaw(f, s, raw) = S.Ok); ASSERT((S.Get(f, s, x) = S.Ok) & (x = FLT(raw)));
+      f.data[place[0] DIV 8] := 0; ASSERT(S.Put(f, s, x) = S.Ok); ASSERT((S.GetRaw(f, s, number) = S.Ok) & (number = raw))   (* 53 bits *)
+    END
+  END
+END One;
+
+PROCEDURE main(): INTEGER;
+VAR round, k: INTEGER;
+BEGIN
+  Random.Seed(seed, 20261227); f.length := 8;
+  FOR round := 1 TO 3 DO
+    FOR k := 0 TO 64 * 64 * 4 - 1 DO
+      s.start := k DIV 256; s.length := k DIV 4 MOD 64 + 1; s.bigEndian := ODD(k); s.signed := ODD(k DIV 2); One
+    END
+  END;
+  f.fd := TRUE;
+  FOR round := 1 TO 30000 DO
+    CASE Between(0, 7) OF 0: f.length := 12 | 1: f.length := 16 | 2: f.length := 20 | 3: f.length := 24 | 4: f.length := 32 | 5: f.length := 48
+    | 6: f.length := 64 | 7: f.length := 5 END;
+    s.start := Between(0, 511); s.length := Between(1, 64); s.bigEndian := Between(0, 1) = 0; s.signed := Between(0, 1) = 0; One
+  END
+RETURN 0
+END main;
+END Main.
